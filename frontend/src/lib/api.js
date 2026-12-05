@@ -18,6 +18,7 @@ http.interceptors.response.use(
         return http(cfg);
       } catch (e) {
         refreshing = null;
+        console.warn("[API 401] Token refresh failed for", cfg?.url, e?.response?.status, e?.response?.data || e?.message);
       }
     }
     return Promise.reject(err);

@@ -15,6 +15,7 @@ import bcrypt
 import jwt
 import httpx
 from fastapi import FastAPI, APIRouter, Request, Response, HTTPException, Depends
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -86,9 +87,23 @@ def public_user(u):
     return {k: u.get(k) for k in ("user_id", "email", "name", "picture", "role", "auth_provider")}
 
 
+def _auth_req_meta(request: Request, bearer: Optional[str] = None):
+    return {
+        "method": request.method,
+        "path": request.url.path,
+        "origin": request.headers.get("origin"),
+        "referer": request.headers.get("referer"),
+        "host": request.headers.get("host"),
+        "xf_proto": request.headers.get("x-forwarded-proto"),
+        "cookie_keys": sorted(request.cookies.keys()),
+        "has_bearer": bool(bearer),
+    }
+
+
 async def get_current_user(request: Request):
     bearer = request.headers.get("Authorization", "")
     bearer = bearer[7:] if bearer.startswith("Bearer ") else None
+    meta = _auth_req_meta(request, bearer)
     st = request.cookies.get("session_token") or bearer
     if st:
         s = await db.user_sessions.find_one({"session_token": st}, {"_id": 0})
@@ -102,19 +117,28 @@ async def get_current_user(request: Request):
                 u = await db.users.find_one({"user_id": s["user_id"]}, {"_id": 0, "password_hash": 0})
                 if u:
                     return u
+                logger.warning("Auth 401: session user not found user_id=%s meta=%s", s["user_id"], meta)
+            else:
+                logger.warning("Auth: session_token expired user_id=%s exp=%s meta=%s", s.get("user_id"), exp.isoformat(), meta)
     at = request.cookies.get("access_token") or bearer
+    token_source = "cookie" if request.cookies.get("access_token") else ("bearer" if bearer else "none")
     if not at:
+        logger.warning("Auth 401: missing access_token and bearer meta=%s", meta)
         raise HTTPException(401, "Not authenticated")
     try:
         payload = jwt.decode(at, os.environ["JWT_SECRET"], algorithms=[JWT_ALG])
     except jwt.ExpiredSignatureError:
+        logger.warning("Auth 401: access_token expired source=%s meta=%s", token_source, meta)
         raise HTTPException(401, "Token expired")
-    except jwt.InvalidTokenError:
+    except jwt.InvalidTokenError as e:
+        logger.warning("Auth 401: invalid access_token source=%s err=%s meta=%s", token_source, e, meta)
         raise HTTPException(401, "Invalid token")
     if payload.get("type") != "access":
+        logger.warning("Auth 401: wrong token type=%s source=%s meta=%s", payload.get("type"), token_source, meta)
         raise HTTPException(401, "Invalid token type")
     u = await db.users.find_one({"user_id": payload["sub"]}, {"_id": 0, "password_hash": 0})
     if not u:
+        logger.warning("Auth 401: user not found sub=%s meta=%s", payload.get("sub"), meta)
         raise HTTPException(401, "User not found")
     return u
 
@@ -131,48 +155,63 @@ class LoginIn(BaseModel):
 
 
 @api.post("/auth/register")
-async def register(body: RegisterIn, response: Response):
+async def register(body: RegisterIn, request: Request, response: Response):
     email = body.email.lower()
     if await db.users.find_one({"email": email}):
+        logger.warning("Register 400: duplicate email=%s origin=%s", email, request.headers.get("origin"))
         raise HTTPException(400, "An account with this email already exists")
     u = {"user_id": new_id("user"), "email": email, "name": body.name.strip(), "role": "user", "auth_provider": "password",
          "password_hash": hash_password(body.password), "created_at": now().isoformat()}
     await db.users.insert_one(u)
     set_jwt_cookies(response, u["user_id"])
+    logger.info("Register 200: user_id=%s email=%s origin=%s", u["user_id"], email, request.headers.get("origin"))
     return public_user(u)
 
 
 @api.post("/auth/login")
 async def login(body: LoginIn, request: Request, response: Response):
     email = body.email.lower()
+    origin = request.headers.get("origin")
     ident = f"login:{email}"
     att = await db.login_attempts.find_one({"identifier": ident})
     if att and att.get("count", 0) >= 5:
         locked = att.get("last")
         if locked and locked.replace(tzinfo=timezone.utc) > now() - timedelta(minutes=15):
+            logger.warning("Login 429: account locked email=%s attempts=%s origin=%s", email, att.get("count"), origin)
             raise HTTPException(429, "Too many failed attempts. Try again in 15 minutes.")
         await db.login_attempts.delete_one({"identifier": ident})
     u = await db.users.find_one({"email": email})
     if not u or not u.get("password_hash") or not verify_password(body.password, u["password_hash"]):
+        reason = "user_not_found" if not u else ("no_password_hash" if not u.get("password_hash") else "password_mismatch")
+        logger.warning("Login 401: email=%s reason=%s origin=%s", email, reason, origin)
         await db.login_attempts.update_one({"identifier": ident}, {"$inc": {"count": 1}, "$set": {"last": now()}}, upsert=True)
         raise HTTPException(401, "Invalid email or password")
     await db.login_attempts.delete_one({"identifier": ident})
     set_jwt_cookies(response, u["user_id"])
+    logger.info("Login 200: user_id=%s email=%s origin=%s cookies_set=[access_token,refresh_token]", u["user_id"], email, origin)
     return public_user(u)
 
 
 @api.post("/auth/refresh")
 async def refresh(request: Request, response: Response):
+    meta = _auth_req_meta(request)
     rt = request.cookies.get("refresh_token")
     if not rt:
+        logger.warning("Refresh 401: missing refresh_token cookie meta=%s", meta)
         raise HTTPException(401, "No refresh token")
     try:
         p = jwt.decode(rt, os.environ["JWT_SECRET"], algorithms=[JWT_ALG])
-    except jwt.InvalidTokenError:
+    except jwt.ExpiredSignatureError:
+        logger.warning("Refresh 401: refresh_token expired meta=%s", meta)
+        raise HTTPException(401, "Invalid refresh token")
+    except jwt.InvalidTokenError as e:
+        logger.warning("Refresh 401: invalid refresh_token err=%s meta=%s", e, meta)
         raise HTTPException(401, "Invalid refresh token")
     if p.get("type") != "refresh":
+        logger.warning("Refresh 401: wrong token type=%s meta=%s", p.get("type"), meta)
         raise HTTPException(401, "Invalid token type")
     response.set_cookie("access_token", make_token(p["sub"], "access", timedelta(minutes=15)), httponly=True, secure=True, samesite="none", max_age=900, path="/")
+    logger.info("Refresh 200: user_id=%s origin=%s", p.get("sub"), meta.get("origin"))
     return {"ok": True}
 
 
@@ -185,6 +224,7 @@ async def google_session(body: SessionIn, response: Response):
     async with httpx.AsyncClient(timeout=15) as c:
         r = await c.get("https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data", headers={"X-Session-ID": body.session_id})
     if r.status_code != 200:
+        logger.warning("Google session 401: emergent oauth status=%s", r.status_code)
         raise HTTPException(401, "Google sign-in failed")
     d = r.json()
     email = d["email"].lower()
@@ -776,14 +816,31 @@ app.include_router(api)
 
 origins = os.environ.get("CORS_ORIGINS", "*").strip()
 allowed_origins = [] if origins == "*" else [o.strip().rstrip("/") for o in origins.split(",") if o.strip()]
+cors_regex = r"https?://(localhost|127\.0\.0\.1)(:\d+)?|https://([a-z0-9-]+\.)*vercel\.app" if origins == "*" else None
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
     allow_origins=allowed_origins,
-    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?|https://([a-z0-9-]+\.)*vercel\.app" if origins == "*" else None,
+    allow_origin_regex=cors_regex,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(HTTPException)
+async def log_http_exception(request: Request, exc: HTTPException):
+    if exc.status_code >= 400:
+        logger.warning(
+            "HTTP %s %s %s detail=%s origin=%s cookie_keys=%s has_auth=%s",
+            exc.status_code,
+            request.method,
+            request.url.path,
+            exc.detail,
+            request.headers.get("origin"),
+            sorted(request.cookies.keys()),
+            bool(request.headers.get("authorization")),
+        )
+    return await http_exception_handler(request, exc)
 
 
 @app.on_event("startup")
@@ -799,9 +856,21 @@ async def startup():
     await db.login_attempts.create_index("identifier")
     await db.user_sessions.create_index("session_token")
     email = os.environ["ADMIN_EMAIL"].lower()
-    if not await db.users.find_one({"email": email}):
+    existing_admin = await db.users.find_one({"email": email})
+    if not existing_admin:
         await db.users.insert_one({"user_id": new_id("user"), "email": email, "name": "Admin", "role": "admin", "auth_provider": "password",
                                    "password_hash": hash_password(os.environ["ADMIN_PASSWORD"]), "created_at": now().isoformat()})
+    logger.info(
+        "Startup complete: db=%s cors_origins=%s allowed_origins=%s cors_regex=%s admin_email=%s admin_created=%s gemini_configured=%s jwt_secret_len=%s",
+        db.name,
+        origins,
+        allowed_origins,
+        cors_regex,
+        email,
+        not existing_admin,
+        bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")),
+        len(os.environ.get("JWT_SECRET", "")),
+    )
 
 
 @app.on_event("shutdown")
